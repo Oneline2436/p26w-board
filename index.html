@@ -413,7 +413,7 @@
           <span class="badge badge-green">零反代风险</span>
         </div>
         <p style="margin:0 0 10px;font-size:12.5px;color:var(--muted);">
-          仅使用你自己的 <b>GitHub Fine-grained PAT（仅限本私有库 Contents 读写权限）</b>。Token 只存于本设备浏览器，绝不写入仓库。开启后，手机/iPad/电脑打勾自动实时同步，Remote AGY 也能直接读到最新进度！
+          仅使用你自己的 <b>GitHub Fine-grained PAT（仅限本私有库 Contents 读写权限）</b>。Token 只存于本设备浏览器，绝不写入仓库。只需在<b>一台设备</b>填好一次，再点下方「复制一键配对链接」发给手机/平板点开，即可零输入永久三端自动同步（切换页面/解锁回前台自动拉取最新打勾）！
         </p>
         <div class="field-group">
           <label>私有仓库（格式：<code>GitHub用户名/仓库名</code>）</label>
@@ -431,7 +431,8 @@
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
           <button class="btn-accent" id="ghSaveSyncBtn">☁️ 保存并立即双向同步</button>
-          <button class="btn-ghost" id="ghPullBtn">⬇️ 手动拉取云端</button>
+          <button class="btn" id="ghPairLinkBtn">📲 复制一键配对链接（发给手机/平板）</button>
+          <button class="btn-ghost" id="ghPullBtn">⬇️ 强制拉取云端</button>
           <button class="btn-ghost" id="ghClearBtn" style="color:var(--danger);">清除密钥</button>
         </div>
         <div id="ghStatusMsg" style="font-size:12.5px;color:var(--muted);margin-top:8px;"></div>
@@ -515,8 +516,8 @@ function loadGhCfg() {
   } catch (e) {}
   return { repo: "", branch: "main", token: "" };
 }
-function saveState(triggerCloud = true) {
-  state.updated_at = new Date().toISOString();
+function saveState(triggerCloud = true, touchTimestamp = true) {
+  if (touchTimestamp) state.updated_at = new Date().toISOString();
   try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (e) {}
   if (triggerCloud && ghCfg.repo && ghCfg.token) scheduleCloudPush();
 }
@@ -548,7 +549,7 @@ function initTheme() {
 }
 document.getElementById("themeBtn").addEventListener("click", () => {
   state.theme = (state.theme === "dark") ? "light" : "dark";
-  initTheme(); saveState(false);
+  initTheme(); saveState(false, false);
 });
 
 function setSyncBadge(cls, text) {
@@ -558,6 +559,9 @@ function setSyncBadge(cls, text) {
 }
 
 // ===== GitHub Private Repo Real-Time Sync (progress.json) =====
+let lastPullAt = 0;
+let isPushing = false;
+
 function utf8ToBase64(str) {
   const bytes = new TextEncoder().encode(str);
   let bin = "";
@@ -570,10 +574,30 @@ function base64ToUtf8(b64) {
   return new TextDecoder().decode(bytes);
 }
 
+function tryImportPairHash() {
+  if (!location.hash || !location.hash.startsWith("#pair=")) return false;
+  try {
+    const raw = location.hash.slice(6);
+    const cfg = JSON.parse(base64ToUtf8(decodeURIComponent(raw)));
+    if (cfg && cfg.repo && cfg.token) {
+      ghCfg = {
+        repo: String(cfg.repo).trim(),
+        branch: String(cfg.branch || "main").trim() || "main",
+        token: String(cfg.token).trim()
+      };
+      localStorage.setItem(GH_CFG_KEY, JSON.stringify(ghCfg));
+      history.replaceState(null, "", location.pathname + location.search);
+      return true;
+    }
+  } catch (e) {}
+  return false;
+}
+
 async function ghFetchProgress() {
   if (!ghCfg.repo || !ghCfg.token) return null;
   const url = `https://api.github.com/repos/${ghCfg.repo}/contents/progress.json?ref=${encodeURIComponent(ghCfg.branch || "main")}&t=${Date.now()}`;
   const res = await fetch(url, {
+    cache: "no-store",
     headers: { "Authorization": `Bearer ${ghCfg.token}`, "Accept": "application/vnd.github+json" }
   });
   if (res.status === 404) return { sha: null, data: null };
@@ -582,48 +606,65 @@ async function ghFetchProgress() {
   return { sha: j.sha, data: JSON.parse(base64ToUtf8(j.content)) };
 }
 
-async function pullCloudProgress(silent = false) {
+async function pullCloudProgress(silent = false, force = false) {
   if (!ghCfg.repo || !ghCfg.token) {
     setSyncBadge("", "💾 本机");
-    return;
+    return { ok: false, remoteExists: false, applied: false };
   }
+  if ((pushTimer || isPushing) && !force) {
+    return { ok: true, remoteExists: true, applied: false };
+  }
+  lastPullAt = Date.now();
   setSyncBadge("", "🔄 拉取中");
   try {
     const remote = await ghFetchProgress();
-    if (remote && remote.data) {
+    let applied = false;
+    const remoteExists = !!(remote && remote.data);
+    if (remoteExists) {
       const rTime = remote.data.updated_at || "";
       const lTime = state.updated_at || "";
-      if (rTime >= lTime || Object.keys(state.checked).length === 0) {
-        state.checked = { ...state.checked, ...(remote.data.checked || {}) };
-        state.customTasks = remote.data.customTasks || state.customTasks;
-        if (remote.data.memo && (!state.memo || rTime > lTime)) state.memo = remote.data.memo;
+      const localEmpty = Object.keys(state.checked || {}).length === 0 && !state.memo && Object.keys(state.customTasks || {}).length === 0;
+      if (force || localEmpty || (rTime && (!lTime || rTime >= lTime))) {
+        state.checked = { ...(remote.data.checked || {}) };
+        state.customTasks = remote.data.customTasks || {};
+        if (typeof remote.data.memo === "string") state.memo = remote.data.memo;
         state.updated_at = rTime || state.updated_at;
-        saveState(false);
-        document.getElementById("teacherMemo").value = state.memo;
+        saveState(false, false);
+        const memoEl = document.getElementById("teacherMemo");
+        if (memoEl) memoEl.value = state.memo;
         renderAll();
+        applied = true;
       }
     }
     setSyncBadge("ok", "☁️ 已同步");
     if (!silent) setGhMsg("已从私有仓库拉取最新三端进度（" + new Date().toLocaleTimeString() + "）");
+    return { ok: true, remoteExists, applied };
   } catch (e) {
     setSyncBadge("err", "⚠️ 同步失败");
     if (!silent) setGhMsg("拉取失败：" + e.message + "（请检查仓库名与 Fine-grained PAT 权限）");
+    return { ok: false, remoteExists: false, applied: false };
   }
 }
 
 function scheduleCloudPush() {
   if (pushTimer) clearTimeout(pushTimer);
   setSyncBadge("", "🔄 待同步");
-  pushTimer = setTimeout(() => pushCloudProgress(true), 1200);
+  pushTimer = setTimeout(() => {
+    pushTimer = null;
+    pushCloudProgress(true);
+  }, 900);
 }
 
-async function pushCloudProgress(silent = false) {
-  if (!ghCfg.repo || !ghCfg.token) return;
+async function pushCloudProgress(silent = false, retried = false) {
+  if (!ghCfg.repo || !ghCfg.token) return false;
+  if (pushTimer) { clearTimeout(pushTimer); pushTimer = null; }
+  isPushing = true;
   setSyncBadge("", "🔄 同步中");
   try {
     const remote = await ghFetchProgress();
+    const nowIso = new Date().toISOString();
     const payload = {
-      updated_at: new Date().toISOString(),
+      updated_at: nowIso,
       checked: state.checked,
       customTasks: state.customTasks,
       memo: state.memo
@@ -644,12 +685,22 @@ async function pushCloudProgress(silent = false) {
       },
       body: JSON.stringify(body)
     });
+    if (res.status === 409 && !retried) {
+      isPushing = false;
+      return await pushCloudProgress(silent, true);
+    }
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    state.updated_at = nowIso;
+    saveState(false, false);
     setSyncBadge("ok", "☁️ 已同步");
     if (!silent) setGhMsg("已双向同步到 GitHub 私有库 progress.json（" + new Date().toLocaleTimeString() + "）");
+    return true;
   } catch (e) {
     setSyncBadge("err", "⚠️ 同步失败");
     if (!silent) setGhMsg("推送失败：" + e.message);
+    return false;
+  } finally {
+    isPushing = false;
   }
 }
 
@@ -1145,10 +1196,31 @@ function initControls() {
     };
     localStorage.setItem(GH_CFG_KEY, JSON.stringify(ghCfg));
     if (!ghCfg.repo || !ghCfg.token) { setGhMsg("请同时填写仓库名（如 user/repo）和 Fine-grained PAT。"); return; }
-    await pullCloudProgress(false);
-    await pushCloudProgress(false);
+    const res = await pullCloudProgress(false, false);
+    if (res.ok && (!res.remoteExists || !res.applied)) {
+      await pushCloudProgress(false);
+    }
   });
-  document.getElementById("ghPullBtn").addEventListener("click", () => pullCloudProgress(false));
+  document.getElementById("ghPairLinkBtn").addEventListener("click", () => {
+    const repo = (document.getElementById("ghRepo").value.trim() || ghCfg.repo || "").trim();
+    const branch = (document.getElementById("ghBranch").value.trim() || ghCfg.branch || "main").trim();
+    const token = (document.getElementById("ghToken").value.trim() || ghCfg.token || "").trim();
+    if (!repo || !token) {
+      setGhMsg("请先在这台设备填好私有仓库名与 PAT，再生成配对链接。");
+      return;
+    }
+    const payload = encodeURIComponent(utf8ToBase64(JSON.stringify({ repo, branch, token })));
+    const link = location.origin + location.pathname + "#pair=" + payload;
+    const okMsg = "✅ 已复制一键配对链接！发到自己手机/iPad 打开一次即可永久自动同步（切勿发给他人）。";
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(link).then(() => setGhMsg(okMsg)).catch(() => {
+        window.prompt("请全选复制下方一键配对链接，发给自己手机/平板打开：", link);
+      });
+    } else {
+      window.prompt("请全选复制下方一键配对链接，发给自己手机/平板打开：", link);
+    }
+  });
+  document.getElementById("ghPullBtn").addEventListener("click", () => pullCloudProgress(false, true));
   document.getElementById("ghClearBtn").addEventListener("click", () => {
     ghCfg = { repo: "", branch: "main", token: "" };
     localStorage.removeItem(GH_CFG_KEY);
@@ -1231,10 +1303,32 @@ function renderAll() {
   window.renderMath();
 }
 
+const pairedNow = tryImportPairHash();
 initTheme();
 initControls();
 renderAll();
-if (ghCfg.repo && ghCfg.token) pullCloudProgress(true);
+if (ghCfg.repo && ghCfg.token) {
+  pullCloudProgress(!pairedNow, pairedNow).then((res) => {
+    if (pairedNow && res && res.ok) {
+      setGhMsg("✅ 本设备已自动配对并同步云端打勾进度（链接密钥痕迹已自动清除）！");
+    }
+  });
+}
+
+function triggerForegroundSync() {
+  if (!ghCfg.repo || !ghCfg.token) return;
+  if (Date.now() - lastPullAt < 3000) return;
+  pullCloudProgress(true, false);
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") triggerForegroundSync();
+});
+window.addEventListener("focus", triggerForegroundSync);
+setInterval(() => {
+  if (!document.hidden && ghCfg.repo && ghCfg.token && !pushTimer && !isPushing) {
+    pullCloudProgress(true, false);
+  }
+}, 45000);
 </script>
 </body>
 </html>

@@ -1,4 +1,4 @@
-const CACHE_NAME = "bnu-final-planner-v2";
+const CACHE_NAME = "bnu-final-planner-v3";
 const ASSETS = ["./", "./index.html", "./manifest.json", "./icon-192.png", "./icon-512.png", "./icon.svg"];
 
 self.addEventListener("install", (e) => {
@@ -15,14 +15,16 @@ self.addEventListener("activate", (e) => {
   self.clients.claim();
 });
 
-// Network-first so git push updates appear immediately; also cache KaTeX CDN for offline LaTeX rendering
+// Network-first with no-cache revalidation so git push updates appear immediately on iOS/iPadOS Safari & PWA
 self.addEventListener("fetch", (e) => {
   const url = new URL(e.request.url);
   if (e.request.method !== "GET") return;
-  const cacheable = (url.origin === location.origin) || (url.hostname === "cdn.jsdelivr.net" && url.pathname.includes("katex"));
-  if (!cacheable) return;
+  const isSameOrigin = url.origin === location.origin;
+  const isKatex = url.hostname === "cdn.jsdelivr.net" && url.pathname.includes("katex");
+  if (!isSameOrigin && !isKatex) return;
+  const req = isSameOrigin ? new Request(e.request, { cache: "no-cache" }) : e.request;
   e.respondWith(
-    fetch(e.request)
+    fetch(req)
       .then((res) => {
         if (res && (res.status === 200 || res.type === "cors")) {
           const copy = res.clone();
