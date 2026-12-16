@@ -442,10 +442,10 @@
       <div class="card">
         <div class="card-title">
           <span>📎 上传新资料到私有库 <code>materials/</code>（供主脑直读）</span>
-          <span class="badge badge-dark">≤ 10 MB</span>
+          <span class="badge badge-dark">≤ 50 MB</span>
         </div>
         <p style="margin:0 0 10px;font-size:12.5px;color:var(--muted);">
-          手机拍到板书/老师刚发考纲 PDF，既可以<b>直接在 Remote AGY 对话里发附件</b>，也可以在这里点一下直接上传进私有库对应科目的 <code>inbox/</code> 目录！
+          手机拍到板书/老师刚发讲义或考纲 PDF（支持至 <b>50 MB</b>，20–50 MB 自动走 Git Data API 大文件通道），既可在这里直传进私有库 <code>inbox/</code>，超过 50 MB 也可拆册或直接在 Remote AGY 对话框发附件！
         </p>
         <div class="field-group">
           <label>归档科目目录</label>
@@ -459,8 +459,8 @@
           </select>
         </div>
         <div class="field-group">
-          <label>选择文件（PDF / 照片 / 截图 / Markdown / 文本）</label>
-          <input type="file" id="uploadFileInput" accept=".pdf,.png,.jpg,.jpeg,.webp,.md,.txt,.tex,.docx" />
+          <label>选择文件（PDF / 照片 / 压缩包 / Markdown / Office）</label>
+          <input type="file" id="uploadFileInput" accept=".pdf,.png,.jpg,.jpeg,.webp,.md,.txt,.tex,.docx,.pptx,.xlsx,.zip,.rar,.7z" />
         </div>
         <button class="btn" id="doUploadBtn">⬆️ 上传至私有库 inbox/ 并填入提示词</button>
         <div id="uploadMsg" style="font-size:12.5px;color:var(--muted);margin-top:8px;"></div>
@@ -866,6 +866,41 @@ function setGhMsg(msg) {
 }
 
 // ===== Direct Upload to Private Repo materials/<subDir>/inbox/ =====
+function readFileAsBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const str = String(reader.result || "");
+      const idx = str.indexOf(",");
+      resolve(idx >= 0 ? str.slice(idx + 1) : str);
+    };
+    reader.onerror = () => reject(new Error("读取本地文件失败"));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function ghJsonRequest(url, method, body) {
+  const opts = {
+    method,
+    headers: {
+      "Authorization": `Bearer ${ghCfg.token}`,
+      "Accept": "application/vnd.github+json"
+    }
+  };
+  if (body !== undefined) {
+    opts.headers["Content-Type"] = "application/json";
+    opts.body = JSON.stringify(body);
+  }
+  const res = await fetch(url, opts);
+  let payload = null;
+  try { payload = await res.json(); } catch (_) {}
+  if (!res.ok) {
+    const detail = payload && payload.message ? ` (${payload.message})` : "";
+    throw new Error(`HTTP ${res.status}${detail}`);
+  }
+  return payload;
+}
+
 async function uploadFileToGitHub() {
   const msgEl = document.getElementById("uploadMsg");
   if (!ghCfg.repo || !ghCfg.token) {
@@ -875,51 +910,64 @@ async function uploadFileToGitHub() {
   const input = document.getElementById("uploadFileInput");
   const file = input.files && input.files[0];
   if (!file) { msgEl.textContent = "请先选择一个文件。"; return; }
-  if (file.size > 10 * 1024 * 1024) {
-    msgEl.textContent = "文件超过 10 MB，建议压缩或留本地仅提炼目录，不要直接上传大文件进 GitHub。";
+  const MAX_MB = 50;
+  if (file.size > MAX_MB * 1024 * 1024) {
+    msgEl.textContent = `文件超过 ${MAX_MB} MB（当前 ${(file.size / 1024 / 1024).toFixed(1)} MB），已触及 GitHub 单文件软上限；建议拆成上下两册上传，或直接在 Remote AGY 对话框发附件由我自动拆册归档。`;
     return;
   }
   const subDir = document.getElementById("uploadSubDir").value;
+  const branch = ghCfg.branch || "main";
   const dateTag = getBeijingDateIso();
   const safeName = file.name.replace(/[\\/:*?"<>|]/g, "_");
   const repoPath = `materials/${subDir}/inbox/${dateTag}_${safeName}`;
-  msgEl.textContent = `正在上传 ${safeName} (${(file.size/1024).toFixed(0)} KB)...`;
+  const sizeLabel = file.size >= 1024 * 1024
+    ? `${(file.size / 1024 / 1024).toFixed(2)} MB`
+    : `${(file.size / 1024).toFixed(0)} KB`;
+  const commitMsg = `inbox: upload ${safeName} for ${subDir}`;
+  msgEl.textContent = `正在编码 ${safeName} (${sizeLabel})...`;
   try {
-    const buf = await file.arrayBuffer();
-    const bytes = new Uint8Array(buf);
-    let bin = "";
-    const chunk = 0x8000;
-    for (let i = 0; i < bytes.length; i += chunk) {
-      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    const b64 = await readFileAsBase64(file);
+    const apiBase = `https://api.github.com/repos/${ghCfg.repo}`;
+    if (file.size <= 20 * 1024 * 1024) {
+      msgEl.textContent = `正在上传 ${safeName} (${sizeLabel})...`;
+      const encodedPath = repoPath.split("/").map(encodeURIComponent).join("/");
+      const checkUrl = `${apiBase}/contents/${encodedPath}?ref=${encodeURIComponent(branch)}`;
+      let sha = null;
+      const chk = await fetch(checkUrl, { headers: { "Authorization": `Bearer ${ghCfg.token}` } });
+      if (chk.ok) { const cj = await chk.json(); sha = cj.sha; }
+      const putBody = { message: commitMsg, content: b64, branch };
+      if (sha) putBody.sha = sha;
+      await ghJsonRequest(`${apiBase}/contents/${encodedPath}`, "PUT", putBody);
+    } else {
+      // Large file (20-50 MB): Git Data API (blob -> tree -> commit -> ref)
+      msgEl.textContent = `大文件通道：正在上传 Blob (${sizeLabel})，请勿关闭页面...`;
+      const blob = await ghJsonRequest(`${apiBase}/git/blobs`, "POST", {
+        content: b64,
+        encoding: "base64"
+      });
+      msgEl.textContent = "Blob 已上传，正在写入私有库提交...";
+      const refObj = await ghJsonRequest(`${apiBase}/git/ref/heads/${encodeURIComponent(branch)}`, "GET");
+      const parentSha = refObj.object.sha;
+      const parentCommit = await ghJsonRequest(`${apiBase}/git/commits/${parentSha}`, "GET");
+      const newTree = await ghJsonRequest(`${apiBase}/git/trees`, "POST", {
+        base_tree: parentCommit.tree.sha,
+        tree: [{ path: repoPath, mode: "100644", type: "blob", sha: blob.sha }]
+      });
+      const newCommit = await ghJsonRequest(`${apiBase}/git/commits`, "POST", {
+        message: commitMsg,
+        tree: newTree.sha,
+        parents: [parentSha]
+      });
+      await ghJsonRequest(`${apiBase}/git/refs/heads/${encodeURIComponent(branch)}`, "PATCH", {
+        sha: newCommit.sha,
+        force: false
+      });
     }
-    const b64 = btoa(bin);
-    // Check if exists for sha
-    const checkUrl = `https://api.github.com/repos/${ghCfg.repo}/contents/${repoPath.split("/").map(encodeURIComponent).join("/")}?ref=${encodeURIComponent(ghCfg.branch || "main")}`;
-    let sha = null;
-    const chk = await fetch(checkUrl, { headers: { "Authorization": `Bearer ${ghCfg.token}` } });
-    if (chk.ok) { const cj = await chk.json(); sha = cj.sha; }
-    const putBody = {
-      message: `inbox: upload ${safeName} for ${subDir}`,
-      content: b64,
-      branch: ghCfg.branch || "main"
-    };
-    if (sha) putBody.sha = sha;
-    const putUrl = `https://api.github.com/repos/${ghCfg.repo}/contents/${repoPath.split("/").map(encodeURIComponent).join("/")}`;
-    const res = await fetch(putUrl, {
-      method: "PUT",
-      headers: {
-        "Authorization": `Bearer ${ghCfg.token}`,
-        "Accept": "application/vnd.github+json",
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify(putBody)
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
     lastUploadedPath = repoPath;
     activeScenario = "newfile";
     document.getElementById("promptDetailInput").value = `已上传至仓库：${repoPath}`;
     renderSyncPanel();
-    msgEl.textContent = `✅ 已上传到私有库：${repoPath}！已自动切到「上传老师新文件」模板，点上方复制发给 Remote AGY 即可处理。`;
+    msgEl.textContent = `✅ 已上传到私有库：${repoPath} (${sizeLabel})！已自动切到「上传老师新文件」模板，点上方复制发给 Remote AGY 即可处理。`;
   } catch (e) {
     msgEl.textContent = "上传失败：" + e.message;
   }
