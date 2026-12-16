@@ -442,10 +442,10 @@
       <div class="card">
         <div class="card-title">
           <span>📎 上传新资料到私有库 <code>materials/</code>（供主脑直读）</span>
-          <span class="badge badge-dark">≤ 50 MB</span>
+          <span class="badge badge-dark">≤ 35 MB</span>
         </div>
         <p style="margin:0 0 10px;font-size:12.5px;color:var(--muted);">
-          手机拍到板书/老师刚发讲义或考纲 PDF（支持至 <b>50 MB</b>，20–50 MB 自动走 Git Data API 大文件通道），既可在这里直传进私有库 <code>inbox/</code>，超过 50 MB 也可拆册或直接在 Remote AGY 对话框发附件！
+          手机拍到板书/老师刚发讲义或考纲 PDF（实测可靠支持至 <b>35 MB</b>，因 GitHub REST API Base64 请求体限制）；超过 35 MB 请先传到 <b>Google Drive</b> 并把链接发给 Remote AGY，由云端直拉拆册并 <code>git push</code> 入库！
         </p>
         <div class="field-group">
           <label>归档科目目录</label>
@@ -910,9 +910,9 @@ async function uploadFileToGitHub() {
   const input = document.getElementById("uploadFileInput");
   const file = input.files && input.files[0];
   if (!file) { msgEl.textContent = "请先选择一个文件。"; return; }
-  const MAX_MB = 50;
+  const MAX_MB = 35;
   if (file.size > MAX_MB * 1024 * 1024) {
-    msgEl.textContent = `文件超过 ${MAX_MB} MB（当前 ${(file.size / 1024 / 1024).toFixed(1)} MB），已触及 GitHub 单文件软上限；建议拆成上下两册上传，或直接在 Remote AGY 对话框发附件由我自动拆册归档。`;
+    msgEl.textContent = `文件超过 ${MAX_MB} MB（当前 ${(file.size / 1024 / 1024).toFixed(1)} MB），GitHub 网页 API 转 Base64 后会触发 HTTP 422；请传到你的 Google Drive 后把链接发给 Remote AGY，由云端直拉拆册并 git push 入库。`;
     return;
   }
   const subDir = document.getElementById("uploadSubDir").value;
